@@ -545,7 +545,7 @@ export async function runHook(
   // per-bank lock makes this a no-op — but a session that predates installation never received
   // SessionStart. This limited fallback heals that case without duplicating any survey logic.
   if (cfg.autoSeed !== false && !existsSync(cacheFile)) {
-    startBackgroundSeed(cwd, { limit: cfg.seedLimit, harness: spec.harness });
+    startBackgroundSeed(cwd, { limit: cfg.seedLimit, harness: spec.harness, sessionRoot });
   }
 
   const output = await buildHookOutput({
@@ -560,7 +560,7 @@ export async function runHook(
   // predates the install, so no SessionStart and the first-prompt net already passed). Fire the
   // idempotent engine — the per-bank lock makes repeats free while it builds.
   if (cfg.autoSeed !== false && client.pagesSupported !== false && output.pages.length === 0) {
-    startBackgroundSeed(cwd, { limit: cfg.seedLimit, harness: spec.harness });
+    startBackgroundSeed(cwd, { limit: cfg.seedLimit, harness: spec.harness, sessionRoot });
   }
   let context = output.context;
   if (context && spec.toolHook && sessionId) {

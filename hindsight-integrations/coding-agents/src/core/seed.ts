@@ -21,7 +21,13 @@ export const DEFAULT_SEED_LIMIT = 300;
  *  the child outlives this process; extraction is server-side/async so nothing here blocks. Never throws. */
 export function startBackgroundSeed(
   repoDir: string,
-  opts: { limit?: number; harness?: string; enginePath?: string; spawn?: typeof realSpawn } = {}
+  opts: {
+    limit?: number;
+    harness?: string;
+    sessionRoot?: string;
+    enginePath?: string;
+    spawn?: typeof realSpawn;
+  } = {}
 ): void {
   try {
     const spawnFn = opts.spawn ?? realSpawn;
@@ -39,6 +45,9 @@ export function startBackgroundSeed(
         "--gitlog-limit",
         String(limit),
         ...(opts.harness ? ["--harness", opts.harness] : []),
+        ...(opts.sessionRoot && opts.sessionRoot !== repoDir
+          ? ["--session-root", opts.sessionRoot]
+          : []),
       ],
       {
         detached: true,

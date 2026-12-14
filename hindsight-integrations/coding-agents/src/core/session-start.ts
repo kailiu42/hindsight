@@ -215,7 +215,10 @@ export async function buildSessionStartContext(args: {
   harness?: string;
   stateDir?: string;
   hasGit?: (dir: string) => boolean;
-  startSeed?: (repoDir: string, opts?: { limit?: number; harness?: string }) => void;
+  startSeed?: (
+    repoDir: string,
+    opts?: { limit?: number; harness?: string; sessionRoot?: string }
+  ) => void;
   startSurvey?: typeof startCodebaseSurvey;
   headSha?: (dir: string) => string | null;
   commitsSince?: (dir: string, sinceSha: string) => number | null;
@@ -324,7 +327,13 @@ export async function buildSessionStartContext(args: {
           // Pass the ASKING harness through: without it deepen.js falls back to the config
           // loader's harness default and misfiles this session's survey + git history into the
           // wrong bank (e.g. `opencode::<project>` for a claude-code session). See #3247.
-          startSeed(cwd, { limit: cfg.seedLimit, harness });
+          startSeed(cwd, {
+            limit: cfg.seedLimit,
+            harness,
+            ...(args.sessionRoot && args.sessionRoot !== cwd
+              ? { sessionRoot: args.sessionRoot }
+              : {}),
+          });
           deepening = true;
           // Cold iff the bank has zero source:git docs and no survey baseline (an undefined result
           // — server error — is NOT treated as cold; we never surveyed/noted on an unconfirmed-empty

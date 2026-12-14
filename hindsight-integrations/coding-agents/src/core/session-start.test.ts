@@ -204,6 +204,27 @@ describe("buildSessionStartContext", () => {
     expect(startSeed).toHaveBeenCalledWith("/repo/dir", { limit: 300, harness: "codex" });
   });
 
+  it("threads sessionRoot to startSeed when a resumed session moved to another cwd", async () => {
+    const client = { listDocumentIds: async () => new Set<string>(), listPages: listPagesOk };
+    const startSeed = vi.fn();
+    await buildSessionStartContext({
+      cwd: "/repo/dir/sub",
+      sessionRoot: "/repo/dir",
+      bankId: "bank-1",
+      cfg: resolveConfig(),
+      client,
+      harness: "codex",
+      hasGit: () => true,
+      startSeed,
+      startSurvey: vi.fn().mockResolvedValue(true),
+    });
+    expect(startSeed).toHaveBeenCalledWith("/repo/dir/sub", {
+      limit: 300,
+      harness: "codex",
+      sessionRoot: "/repo/dir",
+    });
+  });
+
   it("cold git repo + codebaseSurvey:false -> starts the seed but NOT the survey", async () => {
     const client = { listDocumentIds: async () => new Set<string>(), listPages: listPagesOk };
     const startSeed = vi.fn();

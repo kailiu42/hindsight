@@ -36,6 +36,7 @@ describe("git layout resolution", () => {
       status: "resolved",
       commonDir: join(realpathSync(repo), ".git"),
       bare: false,
+      worktreeRoot: realpathSync(repo),
     });
   });
 
@@ -44,6 +45,7 @@ describe("git layout resolution", () => {
       status: "resolved",
       commonDir: join(realpathSync(repo), ".git"),
       bare: false,
+      worktreeRoot: realpathSync(worktree),
     });
   });
 
@@ -51,6 +53,12 @@ describe("git layout resolution", () => {
     const nested = join(worktree, "a", "b");
     mkdirSync(nested, { recursive: true });
     expect(resolveProjectRoot(nested)).toEqual({ status: "resolved", root: realpathSync(repo) });
+    expect(probeGitLayout(nested)).toEqual({
+      status: "resolved",
+      commonDir: join(realpathSync(repo), ".git"),
+      bare: false,
+      worktreeRoot: realpathSync(worktree),
+    });
   });
 
   it("reports absence — not failure — outside any repository", () => {

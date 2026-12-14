@@ -26,6 +26,7 @@ import { bankProjectName, deriveBankIdOrSkip } from "./core/bank";
 import { ingestChats } from "./core/chat";
 import { applyBankConfig, loadConfig } from "./core/config";
 import { commitsSince, repoNameOf, retainCommit, syncGitLog } from "./core/git";
+import { probeGitLayout } from "./core/git-layout";
 import { SURVEY_DOC_IDS } from "./core/survey";
 import {
   acquireLease,
@@ -51,16 +52,46 @@ function arg(name: string, def?: string): string | undefined {
   return process.argv.includes(`--${name}`) ? "true" : def;
 }
 
+function samePath(a: string, b: string): boolean {
+  return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+/**
+ * Only inherit `--session-root` when `repo` is not a separate git checkout of its own (i.e. `repo`
+ * is non-git, or sits in the same git worktree as `sessionRoot`). Otherwise `deepen` would ingest
+ * `repo`'s git history into `sessionRoot`'s bank when `resolveWorktrees` is false.
+ */
+function effectiveSessionRoot(repo: string | undefined, sessionRoot: string): string {
+  if (!repo || !sessionRoot || sessionRoot === repo) return "";
+  const repoLayout = probeGitLayout(repo);
+  if (repoLayout.status === "absent") return sessionRoot;
+  if (repoLayout.status !== "resolved") return "";
+  const sessionLayout = probeGitLayout(sessionRoot);
+  if (
+    sessionLayout.status === "resolved" &&
+    (repoLayout.worktreeRoot && sessionLayout.worktreeRoot
+      ? samePath(repoLayout.worktreeRoot, sessionLayout.worktreeRoot)
+      : samePath(repoLayout.commonDir, sessionLayout.commonDir))
+  ) {
+    return sessionRoot;
+  }
+  return "";
+}
+
 const REPO = arg("repo");
+const SESSION_ROOT = effectiveSessionRoot(REPO, arg("session-root") ?? "");
 // The flags fold in BEFORE bank resolution so the keyless-Cloud gate sees the server actually used.
 const cfg0 = {
   ...loadConfig({ harness: arg("harness") ?? undefined, path: arg("config") }),
   ...(arg("api-url") ? { apiUrl: arg("api-url")! } : {}),
   ...(arg("api-token") ? { apiToken: arg("api-token")! } : {}),
 };
+const EXPLICIT_BANK = arg("bank");
 const BANK =
-  arg("bank") ??
-  (REPO ? deriveBankIdOrSkip(cfg0, REPO, arg("harness") ?? cfg0.harness) : cfg0.bankId) ??
+  EXPLICIT_BANK ??
+  (REPO
+    ? deriveBankIdOrSkip(cfg0, REPO, arg("harness") ?? cfg0.harness, SESSION_ROOT)
+    : cfg0.bankId) ??
   undefined;
 const resolved0 = BANK
   ? applyBankConfig(cfg0, BANK, REPO ?? undefined)
@@ -73,9 +104,10 @@ if (cfg.disabled) {
 }
 const HARNESS = arg("harness") ?? cfg0.harness;
 // The repository name the seeded pages are scoped to — see the `project` option below.
-// `resolved0.bankId !== BANK` means a `banks.<id>.bank` rename redirected this run, and several
-// repos may be renamed onto one destination, so the repo cannot claim to name it.
-const PAGE_PROJECT = REPO && resolved0.bankId === BANK ? bankProjectName(cfg, REPO) : undefined;
+// An explicit `--bank` override or a `banks.<id>.bank` rename can point many repos at one shared
+// destination, so neither may claim to name the bank after this single repository.
+const IS_DERIVED_OWN_BANK = Boolean(REPO && !EXPLICIT_BANK && resolved0.bankId === BANK);
+const PAGE_PROJECT = IS_DERIVED_OWN_BANK ? bankProjectName(cfg, REPO!, SESSION_ROOT) : undefined;
 const API_URL = arg("api-url") ?? cfg.apiUrl;
 const API_TOKEN = arg("api-token") ?? cfg.apiToken;
 const CONV = arg("conversations");
@@ -86,7 +118,7 @@ const GIT_INGEST =
 
 if (!REPO || !BANK) {
   console.error(
-    "usage: node deepen.js --repo <path> [--bank <id>] [--harness <name>] " +
+    "usage: node deepen.js --repo <path> [--session-root <path>] [--bank <id>] [--harness <name>] " +
       "[--conversations f.json] [--api-url U] [--api-token X] [--config path] [--gitlog-limit N] [--git-ingest message|full|none]\n" +
       `harnesses: ${HARNESS_NAMES.join(", ")}`
   );
@@ -151,6 +183,7 @@ async function main() {
     const stampFor = (sessionId?: string) =>
       buildRetainStamp(cfg, {
         directory: REPO!,
+        sessionRoot: SESSION_ROOT || undefined,
         harness: HARNESS,
         bankId: FINAL_BANK!,
         sessionId,

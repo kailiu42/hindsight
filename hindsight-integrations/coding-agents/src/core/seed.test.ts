@@ -65,6 +65,39 @@ describe("startBackgroundSeed", () => {
     );
   });
 
+  it("passes --session-root when sessionRoot differs from repoDir and omits it otherwise", () => {
+    const spawn = fakeSpawn();
+    startBackgroundSeed("/notes/chapter", {
+      enginePath: "/dist/deepen.js",
+      harness: "codex",
+      sessionRoot: "/notes",
+      spawn,
+    });
+    expect(spawn).toHaveBeenLastCalledWith(
+      nodeBinary(),
+      [
+        "/dist/deepen.js",
+        "--repo",
+        "/notes/chapter",
+        "--gitlog-limit",
+        String(DEFAULT_SEED_LIMIT),
+        "--harness",
+        "codex",
+        "--session-root",
+        "/notes",
+      ],
+      { detached: true, stdio: expect.anything(), windowsHide: true }
+    );
+
+    startBackgroundSeed("/notes", {
+      enginePath: "/dist/deepen.js",
+      harness: "codex",
+      sessionRoot: "/notes",
+      spawn,
+    });
+    expect(spawn.mock.calls[1][1]).not.toContain("--session-root");
+  });
+
   it("fail-safe: a spawn that throws does not throw out of startBackgroundSeed", () => {
     const spawn = vi.fn().mockImplementation(() => {
       throw new Error("spawn EMFILE");

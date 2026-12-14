@@ -2,8 +2,8 @@
  * deepen's per-bank lease (#4569): a run holds it for as long as it lives — not for a fixed
  * window — and a run whose lease was taken over stops instead of ingesting alongside the new one.
  */
-import { spawn, type ChildProcess } from "node:child_process";
-import { mkdtempSync, readdirSync, rmSync, unlinkSync } from "node:fs";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -98,4 +98,66 @@ it("a run whose lease was taken over stops", async () => {
   // Deleting the owner file is what a reclaim does to the previous holder.
   unlinkSync(await waitForLease());
   expect(await first.exited).toBe(0);
+}, 30_000);
+
+it("ignores --session-root when --repo is a different git repo under resolveWorktrees: false (projectIdFile off)", async () => {
+  const repoA = join(home, "repo-a");
+  const repoB = join(home, "repo-b");
+  mkdirSync(repoA, { recursive: true });
+  mkdirSync(repoB, { recursive: true });
+  execFileSync("git", ["init", "-q", repoA]);
+  execFileSync("git", ["init", "-q", repoB]);
+
+  const seenPaths: string[] = [];
+  const customServer = createServer((req, res) => {
+    seenPaths.push(req.url ?? "");
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify((req.url ?? "").includes("/documents") ? { items: [] } : { ok: true }));
+  });
+  await new Promise<void>((r) => customServer.listen(0, "127.0.0.1", r));
+  const customUrl = `http://127.0.0.1:${(customServer.address() as AddressInfo).port}`;
+
+  const cfgFile = join(home, "coding-agent.json");
+  writeFileSync(
+    cfgFile,
+    JSON.stringify({
+      apiUrl: customUrl,
+      resolveWorktrees: false,
+      retainSessions: false,
+      manageBankConfig: false,
+    })
+  );
+
+  try {
+    let out = "";
+    const child = spawn(
+      process.execPath,
+      [
+        deepen,
+        "--repo",
+        repoB,
+        "--session-root",
+        repoA,
+        "--config",
+        cfgFile,
+        "--harness",
+        "codex",
+        "--git-ingest",
+        "none",
+      ],
+      { env: { ...process.env, TMPDIR: home, HOME: home }, stdio: ["ignore", "pipe", "pipe"] }
+    );
+    children.push(child);
+    child.stdout.on("data", (d) => (out += d));
+    child.stderr.on("data", (d) => (out += d));
+    const code = await new Promise<number | null>((r) => child.once("exit", (c) => r(c)));
+    expect(code, out).toBe(0);
+    expect(out).toContain("bank=coding-agent::repo-b");
+    expect(out).not.toContain("repo-a");
+    expect(seenPaths.some((p) => p.includes("/banks/coding-agent%3A%3Arepo-b/"))).toBe(true);
+    expect(seenPaths.some((p) => p.includes("repo-a"))).toBe(false);
+  } finally {
+    customServer.closeAllConnections();
+    customServer.close();
+  }
 }, 30_000);
