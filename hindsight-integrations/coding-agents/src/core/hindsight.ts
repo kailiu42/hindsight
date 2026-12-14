@@ -143,6 +143,10 @@ export interface ClientOpts {
    *  names no project (#4490). Must be a property of the bank and never of the calling session's
    *  cwd: see `bankProjectName` (#4146). */
   project?: string;
+  /** Human-readable display label (`bank.name`) to seed when a UUID-keyed bank still carries the
+   *  server's default name (empty or equal to `bank_id`), or after a reset. Never overwrites a
+   *  customized `name`. */
+  displayName?: string;
   /** cfg.pageScope: the user's own scope sentence for every page query, "" for none, or undefined
    *  for the built-in clause `project` picks (#6526). */
   pageScope?: string;
@@ -502,6 +506,7 @@ export class HindsightClient {
   private readonly extraHeaders: Record<string, string>;
   readonly bank: string;
   readonly project?: string;
+  readonly displayName?: string;
   private readonly pageScope?: string;
   readonly opIds: string[] = []; // async operation ids collected by retain(), for drain()
   /** Tri-state capability probe: unknown until the first page request, then cached. */
@@ -524,6 +529,7 @@ export class HindsightClient {
     this.extraHeaders = o.headers ?? {};
     this.bank = o.bank;
     this.project = o.project;
+    this.displayName = o.displayName;
     this.pageScope = o.pageScope;
     this.log = o.log ?? (() => {});
     this.maxParallelRetains = o.maxParallelRetains || DEFAULT_MAX_PARALLEL_RETAINS;
@@ -889,6 +895,52 @@ export class HindsightClient {
         await this.req("POST", this.bankUrl("/import"), manifest);
         this.log(`[bank] applied to ${this.bank}: ${Object.keys(manifest.bank).sort().join(", ")}`);
       }
+      await this.ensureDisplayName(opts.reset === true);
+    }
+  }
+
+  /**
+   * Best-effort seed of a human-readable `bank.name` for a UUID-keyed bank when the server still
+   * reports the default name (empty or equal to `bank_id`), or immediately after a reset.
+   *
+   * Checking the live name via `GET /v1/default/banks?q=<bank_id>` rather than relying on a
+   * `GET /config` 404 avoids racing with cold-start retains (such as the survey baseline, which
+   * lazily creates the bank with `name = bank_id` before deepen runs), recovers automatically if a
+   * previous PUT failed, and skips writing whenever a customized name is observed. Both requests
+   * tolerate HTTP 429 with a short timeout so a cosmetic label never stalls background ingestion
+   * behind `rateLimitPatienceMs`.
+   */
+  private async ensureDisplayName(forceOnReset: boolean): Promise<void> {
+    if (!this.displayName) return;
+    const timeoutMs = 5_000;
+    try {
+      if (!forceOnReset) {
+        const list = await this.req(
+          "GET",
+          `${this.apiUrl}/v1/default/banks?q=${encodeURIComponent(this.bank)}&limit=100`,
+          undefined,
+          [429],
+          timeoutMs
+        );
+        if (!list.ok) return;
+        const body = (await list.json()) as {
+          banks?: { bank_id?: string; name?: string | null }[];
+        };
+        const entry = (body.banks ?? []).find((b) => b.bank_id === this.bank);
+        if (!entry) return;
+        const current = (entry.name ?? "").trim();
+        if (current && current !== this.bank) return;
+      }
+      const put = await this.req(
+        "PUT",
+        this.bankUrl(),
+        { name: this.displayName },
+        [429],
+        timeoutMs
+      );
+      if (put.ok) this.log(`[bank] set display name for ${this.bank}: ${this.displayName}`);
+    } catch {
+      /* best-effort — display label is cosmetic and must never fail bank setup */
     }
   }
 

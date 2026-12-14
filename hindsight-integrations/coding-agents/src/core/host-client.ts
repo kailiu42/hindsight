@@ -15,8 +15,9 @@
  * can rotate under them.
  */
 import { applyBankConfig, loadConfig, type Config } from "./config";
-import { bankProjectName, deriveBankIdOrSkip } from "./bank";
+import { bankDisplayName, bankProjectName, BankResolutionError, deriveBankIdOrSkip } from "./bank";
 import { HindsightClient } from "./hindsight";
+import { log } from "./log";
 import { resolveRecallTags } from "./retain-stamp";
 
 /** A host's resolved memory: the config for THIS workspace, the bank it resolved to, and a client
@@ -32,7 +33,7 @@ export interface HostMemory {
 export function resolveHostConfig(
   harness: string,
   directory: string
-): { cfg: Config; bankId: string; project?: string } {
+): { cfg: Config; bankId: string; project?: string; displayName?: string } {
   const cfg0 = loadConfig({ harness });
   // A globally disabled plugin stops HERE, before bank derivation: `disabled` exists to be a
   // zero-overhead baseline — the same agent with no memory — not merely a silent one. Callers
@@ -45,8 +46,21 @@ export function resolveHostConfig(
   const resolved = applyBankConfig(cfg0, bankId, directory);
   // The repository the bank is ABOUT, for page scoping — the same rule as deepen.ts: only a bank
   // that is this repo's, not one a `banks.<id>.bank` rename points several repos at (#4490).
-  const project = resolved.bankId === bankId ? bankProjectName(resolved.cfg, directory) : undefined;
-  return { ...resolved, project };
+  const isOwnBank = resolved.bankId === bankId;
+  // Once `applyBankConfig` disables the workspace (optInOnly rejection, per-bank or per-path
+  // `disabled: true`), skip `.agents/project-id` reads so a disabled host never fails init on a
+  // transient project-id error.
+  const bankCfg = resolved.cfg.disabled ? { ...resolved.cfg, projectIdFile: false } : resolved.cfg;
+  try {
+    const project = isOwnBank ? bankProjectName(bankCfg, directory) : undefined;
+    const displayName =
+      !resolved.cfg.disabled && isOwnBank ? bankDisplayName(resolved.cfg, directory) : undefined;
+    return { ...resolved, project, displayName };
+  } catch (err) {
+    if (!(err instanceof BankResolutionError)) throw err;
+    log.warn(harness, `${err.message} — skipping memory for this session`);
+    return { cfg: { ...resolved.cfg, disabled: true }, bankId: "" };
+  }
 }
 
 /**
@@ -58,23 +72,36 @@ export function resolveHostConfig(
  * sent until a caller asks for something.
  */
 export function resolveHostMemory(harness: string, directory: string): HostMemory {
-  const { cfg, bankId, project } = resolveHostConfig(harness, directory);
-  return {
-    cfg,
-    bankId,
-    client: new HindsightClient({
+  const resolved = resolveHostConfig(harness, directory);
+  const buildClient = (
+    cfg: Config,
+    bankId: string,
+    project: string | undefined,
+    displayName: string | undefined,
+    recallTemplates: string[]
+  ) =>
+    new HindsightClient({
       apiUrl: cfg.apiUrl,
       apiToken: cfg.apiToken,
       headers: cfg.apiHeaders,
       bank: bankId,
       // Names the repo in the initiative pages this host captures, as the seeded pages do.
       project,
+      displayName,
       pageScope: cfg.pageScope,
       maxParallelRetains: cfg.maxParallelRetains,
       observationScopes: cfg.observationScopes,
       pageSearchLimit: cfg.pageSearchLimit,
       recallOptions: cfg.recallOptions,
-      recallTags: resolveRecallTags(cfg.recallTags, { directory, harness, bankId }),
+      recallTags: resolveRecallTags(
+        recallTemplates,
+        {
+          directory,
+          harness,
+          bankId,
+        },
+        cfg.disabled ? { ...cfg, projectIdFile: false } : cfg
+      ),
       recallTagsMatch: cfg.recallTagsMatch,
       // The credential a host STARTED with is not the one it must keep using: enable auth or
       // rotate the key mid-session and the snapshot 401s every call until restart (#3600). Read
@@ -86,6 +113,27 @@ export function resolveHostMemory(harness: string, directory: string): HostMemor
         const live = resolveHostConfig(harness, directory).cfg;
         return live.apiUrl === cfg.apiUrl ? live.apiToken : cfg.apiToken;
       },
-    }),
-  };
+    });
+  try {
+    return {
+      cfg: resolved.cfg,
+      bankId: resolved.bankId,
+      client: buildClient(
+        resolved.cfg,
+        resolved.bankId,
+        resolved.project,
+        resolved.displayName,
+        resolved.bankId ? resolved.cfg.recallTags : []
+      ),
+    };
+  } catch (err) {
+    if (!(err instanceof BankResolutionError)) throw err;
+    log.warn(harness, `${err.message} — skipping memory for this session`);
+    const disabledCfg = { ...resolved.cfg, disabled: true };
+    return {
+      cfg: disabledCfg,
+      bankId: "",
+      client: buildClient(disabledCfg, "", undefined, undefined, []),
+    };
+  }
 }

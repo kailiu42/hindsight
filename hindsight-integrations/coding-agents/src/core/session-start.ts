@@ -29,7 +29,7 @@ import { SURVEY_DOC_IDS, startCodebaseSurvey, type SurveyHarness } from "./surve
 import { applyBankConfig, loadConfig } from "./config";
 import { DAEMON_WAIT_SESSION_START_MS, ensureDaemon } from "./daemon";
 import type { Config } from "./config";
-import { bankProjectName, deriveBankIdOrSkip } from "./bank";
+import { bankDisplayName, bankProjectName, deriveBankIdOrSkip } from "./bank";
 import { brandWord } from "./brand";
 import { diag, readHookEvent } from "./diag";
 import { setLogLevel } from "./log";
@@ -570,6 +570,7 @@ export async function runSessionStartHook(
       // scope sentence, deepen wrote this repo's back, and every flip re-queued a refresh of every
       // page (#7051).
       project: resolved.bankId === derived ? bankProjectName(cfg, cwd, sessionRoot) : undefined,
+      displayName: resolved.bankId === derived ? bankDisplayName(cfg, cwd, sessionRoot) : undefined,
       maxParallelRetains: cfg.maxParallelRetains,
       observationScopes: cfg.observationScopes,
       // Seeds the pages itself when deepen does not run (no git history, gitIngest "none"), so

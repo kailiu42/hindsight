@@ -14,6 +14,10 @@
  *   3. dynamic — `bankIdTemplate` (default "coding-agent::{gitProject}") with placeholders:
  *        {gitProject}  worktree-aware repo name (all worktrees share it; outside a repo: the
  *                      basename of the directory the SESSION started in, not the agent's live cwd)
+ *        {projectId}   validated RFC 9562 UUID from `.agents/project-id` when `projectIdFile: true`
+ *                      and the canonical project root is trusted (`optInPaths` for bank routing;
+ *                      `optInPaths` or `mapPathToBank` for retain/recall stamps), otherwise falls
+ *                      back to `{gitProject}`
  *        {project}     working-directory basename (no git involved)
  *        {harness}     the entry point asking ("opencode", "claude-code", "codex", "antigravity-cli", ...)
  *        {channel}     $HINDSIGHT_CHANNEL_ID or "default"
@@ -27,12 +31,20 @@
  * hooks skip the session (`deriveBankIdOrSkip`). Guessing there is how a linked worktree ended up
  * with a permanent bank of its own (#3950): a skipped session is recoverable, a scattered one is not.
  */
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, normalize, sep } from "node:path";
 import { diag } from "./diag";
-import { probeGitLayout } from "./git-layout";
+import {
+  errorCode,
+  isTransientFsError,
+  probeGitLayout,
+  TransientFsError,
+  withTransientRetry,
+  type GitLayout,
+} from "./git-layout";
 import { log } from "./log";
+import { readProjectIdFromRoots } from "./project-id";
 import { applyTemplate } from "./template";
 
 export interface BankConfig {
@@ -41,6 +53,7 @@ export interface BankConfig {
   bankIdTemplate?: string;
   mapPathToBank?: Record<string, string>;
   resolveWorktrees?: boolean; // default true: worktrees share the main repo's bank
+  projectIdFile?: boolean; // default false: opt-in `.agents/project-id` UUID lookup (requires trust whitelist)
   optInOnly?: boolean; // memory runs ONLY where opted in (see isOptedIn)
   optInPaths?: string[]; // directories opted in, matched as prefixes
 }
@@ -74,23 +87,36 @@ export class BankResolutionError extends Error {
   }
 }
 
-/** Main-worktree root for a directory inside a git repo (worktree- and bare-repo-aware). */
-export function resolveProjectRoot(directory: string): ProjectRoot {
+type ResolvedRepoRoots =
+  | { status: "resolved"; mainRoot: string; worktreeRoot?: string }
+  | { status: "absent" }
+  | { status: "failed"; reason: string };
+
+function resolveRepoRoots(directory: string): ResolvedRepoRoots {
   if (!directory) return { status: "absent" };
   const layout = probeGitLayout(directory);
   if (layout.status !== "resolved") return layout;
   const commonDir = layout.commonDir;
   // Clones + `git worktree add`: common-dir is `<main root>/.git`.
-  if (basename(commonDir) === ".git") return { status: "resolved", root: dirname(commonDir) };
+  if (basename(commonDir) === ".git") {
+    return { status: "resolved", mainRoot: dirname(commonDir), worktreeRoot: layout.worktreeRoot };
+  }
 
   // A bare-hub keeps its bare repository in a hidden plumbing directory (usually `.bare`), while a
   // standalone bare clone uses its directory name as the project identity.
   if (basename(commonDir).startsWith(".") && layout.bare) {
-    return { status: "resolved", root: dirname(commonDir) };
+    return { status: "resolved", mainRoot: dirname(commonDir), worktreeRoot: layout.worktreeRoot };
   }
 
   // Preserve the historical name for standalone bare repositories such as `myrepo.git`.
-  return { status: "resolved", root: commonDir };
+  return { status: "resolved", mainRoot: commonDir, worktreeRoot: layout.worktreeRoot };
+}
+
+/** Main-worktree root for a directory inside a git repo (worktree- and bare-repo-aware). */
+export function resolveProjectRoot(directory: string): ProjectRoot {
+  const roots = resolveRepoRoots(directory);
+  if (roots.status !== "resolved") return roots;
+  return { status: "resolved", root: roots.mainRoot };
 }
 
 /** Worktree-aware repo name for DOCUMENT IDS (gitlog:<name>, commit context): all worktrees of a
@@ -154,7 +180,7 @@ function dirName(directory: string): string {
  * exported roots are a last rescue, not a new source of truth — and both name the CURRENT
  * session's own project, so neither can reach a repo this session was not already working in.
  */
-function mainWorktreeRoot(directory: string, sessionRoot = ""): ProjectRoot {
+function mainWorktreeRoots(directory: string, sessionRoot = ""): ResolvedRepoRoots {
   const candidates = [
     nearestExistingDir(directory),
     sessionRoot,
@@ -163,14 +189,32 @@ function mainWorktreeRoot(directory: string, sessionRoot = ""): ProjectRoot {
   // A failure anywhere in the cascade is remembered but not returned early: a later candidate may
   // still answer, and only when NONE does does the difference between "no repository here" and
   // "could not tell" matter.
-  let failure: ProjectRoot | null = null;
+  let failure: ResolvedRepoRoots | null = null;
   for (const candidate of candidates) {
     if (!candidate) continue;
-    const projectRoot = resolveProjectRoot(candidate);
-    if (projectRoot.status === "resolved") return projectRoot;
-    if (projectRoot.status === "failed") failure = projectRoot;
+    const roots = resolveRepoRoots(candidate);
+    if (roots.status === "resolved") return roots;
+    if (roots.status === "failed") failure = roots;
   }
   return failure ?? { status: "absent" };
+}
+
+function mainWorktreeRoot(directory: string, sessionRoot = ""): ProjectRoot {
+  const roots = mainWorktreeRoots(directory, sessionRoot);
+  if (roots.status !== "resolved") return roots;
+  return { status: "resolved", root: roots.mainRoot };
+}
+
+function probeFailed(directory: string, reason: string): BankResolutionError {
+  return new BankResolutionError(
+    `git probe failed for ${directory} (${reason}) — refusing to guess a bank id`
+  );
+}
+
+function projectIdFailed(directory: string, reason: string): BankResolutionError {
+  return new BankResolutionError(
+    `project-id read failed for ${directory} (${reason}) — refusing to guess a bank id`
+  );
 }
 
 function gitProjectName(directory: string, resolveWorktrees: boolean, sessionRoot = ""): string {
@@ -181,9 +225,7 @@ function gitProjectName(directory: string, resolveWorktrees: boolean, sessionRoo
     // probe inside one — for a linked worktree it names the worktree instead of the repo, forking
     // it into a bank of its own, forever and silently (#3950). Refuse to guess instead.
     if (projectRoot.status === "failed") {
-      throw new BankResolutionError(
-        `git probe failed for ${directory} (${projectRoot.reason}) — refusing to guess a bank id`
-      );
+      throw probeFailed(directory, projectRoot.reason);
     }
   }
   // Nothing git can name. `directory` is the agent's LIVE working directory and it moves during
@@ -305,6 +347,244 @@ function mappedBank(
     .find((bank) => bank !== undefined);
 }
 
+type CanonicalPathResult =
+  | { status: "resolved"; path: string }
+  | { status: "absent" }
+  | { status: "failed"; reason: string };
+
+/** Resolve canonical realpath with retries on transient OS errors so `EMFILE`/`EAGAIN`/`EIO`
+ *  during trust checking cannot silently demote a trusted repo to a basename fallback (#3950). */
+function resolveCanonicalPath(path: string): CanonicalPathResult {
+  const result = withTransientRetry(() => {
+    try {
+      return realpathSync(path).replace(new RegExp(`\\${sep}+$`), "");
+    } catch (error) {
+      if (isTransientFsError(error)) throw new TransientFsError(errorCode(error));
+      return null;
+    }
+  });
+  if (!result.ok) return { status: "failed", reason: result.reason };
+  return result.value ? { status: "resolved", path: result.value } : { status: "absent" };
+}
+
+/** Whether `canonicalRoot` sits within `configured` (matching either its configured path or its
+ *  resolved realpath, so symlinked optInPaths prefixes like macOS `/var` -> `/private/var` match
+ *  while symlinks inside a trusted prefix pointing outside it are rejected). An unreachable or
+ *  degraded prefix (e.g. an unrelated stale network mount) is treated as unmatched so it cannot
+ *  block unrelated repositories; transient failures on the candidate root itself still fail closed. */
+function matchesTrustedPrefix(canonicalRoot: string, configured: string): boolean {
+  const expanded = configuredDir(configured);
+  if (isWithin(canonicalRoot, expanded)) return true;
+  const canonicalConfigured = resolveCanonicalPath(expanded);
+  return (
+    canonicalConfigured.status === "resolved" && isWithin(canonicalRoot, canonicalConfigured.path)
+  );
+}
+
+type TrustCheckResult =
+  | { status: "trusted" }
+  | { status: "untrusted" }
+  | { status: "failed"; reason: string };
+
+/**
+ * Whether one specific project root is trusted for `.agents/project-id`.
+ *
+ * Trust is always evaluated on the canonical (`realpath`) root that will actually be read — never
+ * on a separate `cwd` that could differ from `sessionRoot`, point into a subdirectory of an
+ * untrusted repo, or traverse a symlink out of the whitelist.
+ */
+function isRootTrustedForProjectId(
+  root: string,
+  config: BankConfig,
+  allowMapPathToBank: boolean
+): TrustCheckResult {
+  const canonicalRoot = resolveCanonicalPath(root);
+  if (canonicalRoot.status === "failed") return canonicalRoot;
+  if (canonicalRoot.status === "absent") return { status: "untrusted" };
+
+  const prefixes = [
+    ...(config.optInPaths ?? []).filter(Boolean),
+    ...(allowMapPathToBank && config.mapPathToBank ? Object.keys(config.mapPathToBank) : []),
+  ];
+  for (const configured of prefixes) {
+    if (matchesTrustedPrefix(canonicalRoot.path, configured)) return { status: "trusted" };
+  }
+  return { status: "untrusted" };
+}
+
+type TrustedRootsResult = { status: "ok"; roots: string[] } | { status: "failed"; reason: string };
+
+/**
+ * Filter candidate `.agents/project-id` roots through the fail-closed trust whitelist.
+ *
+ * Reuses `optInPaths` (even when `optInOnly` is false), plus `mapPathToBank` when resolving
+ * retain/recall stamps on mapped repos. A linked worktree inherits trust from its main checkout,
+ * matching `isOptedIn`. Logs a warning when `optInPaths` is empty and no candidate root matched
+ * an allowed trust source.
+ */
+function selectTrustedProjectIdRoots(
+  candidates: { worktreeRoot?: string; mainRoot?: string; nonGitRoot?: string },
+  config: BankConfig,
+  opts: { allowMapPathToBank: boolean; warnOnEmptyWhitelist: boolean }
+): TrustedRootsResult {
+  const trusted: string[] = [];
+  if (candidates.mainRoot) {
+    const mainTrust = isRootTrustedForProjectId(
+      candidates.mainRoot,
+      config,
+      opts.allowMapPathToBank
+    );
+    if (mainTrust.status === "failed") return mainTrust;
+    const mainTrusted = mainTrust.status === "trusted";
+    if (candidates.worktreeRoot) {
+      if (mainTrusted) {
+        trusted.push(candidates.worktreeRoot);
+      } else {
+        const wtTrust = isRootTrustedForProjectId(
+          candidates.worktreeRoot,
+          config,
+          opts.allowMapPathToBank
+        );
+        if (wtTrust.status === "failed") return wtTrust;
+        if (wtTrust.status === "trusted") trusted.push(candidates.worktreeRoot);
+      }
+    }
+    if (mainTrusted) trusted.push(candidates.mainRoot);
+  } else {
+    const singleRoot = candidates.worktreeRoot ?? candidates.nonGitRoot ?? "";
+    if (singleRoot) {
+      const trust = isRootTrustedForProjectId(singleRoot, config, opts.allowMapPathToBank);
+      if (trust.status === "failed") return trust;
+      if (trust.status === "trusted") trusted.push(singleRoot);
+    }
+  }
+
+  if (
+    trusted.length === 0 &&
+    opts.warnOnEmptyWhitelist &&
+    (config.optInPaths ?? []).filter(Boolean).length === 0
+  ) {
+    log.warn(
+      "project-id",
+      "projectIdFile is enabled but optInPaths is empty — ignoring .agents/project-id (add trusted directory prefixes to optInPaths)"
+    );
+  }
+  return { status: "ok", roots: trusted };
+}
+
+interface ProjectIdentity {
+  /** Validated RFC 9562 UUID from a trusted `.agents/project-id`, if present. */
+  projectId?: string;
+  /** Human-readable project name for this resolved unit. */
+  projectName: string;
+}
+
+interface ProjectIdentityOpts {
+  allowMapPathToBank: boolean;
+  warnOnEmptyWhitelist: boolean;
+  /** Keep fallback worktree-aware in retain/recall stamps so `{projectId}` and `{gitProject}` agree
+   *  even when `resolveWorktrees` is false. */
+  stampWorktreeAwareFallback?: boolean;
+}
+
+/**
+ * Resolve both the optional `.agents/project-id` UUID and the human-readable project name in one
+ * pass, propagating transient git/fs probe failures as `BankResolutionError` (#3950).
+ */
+function resolveProjectIdentity(
+  config: BankConfig,
+  directory: string,
+  sessionRoot: string,
+  opts: ProjectIdentityOpts
+): ProjectIdentity {
+  const resolveWorktrees = config.resolveWorktrees ?? true;
+  const projectIdEnabled = config.projectIdFile === true;
+
+  if (resolveWorktrees) {
+    const roots = mainWorktreeRoots(directory, sessionRoot);
+    if (roots.status === "failed") throw probeFailed(directory, roots.reason);
+    if (roots.status === "resolved") {
+      const projectName = basename(roots.mainRoot);
+      if (!projectIdEnabled) return { projectName };
+      const trusted = selectTrustedProjectIdRoots(
+        { worktreeRoot: roots.worktreeRoot, mainRoot: roots.mainRoot },
+        config,
+        opts
+      );
+      if (trusted.status === "failed") throw projectIdFailed(directory, trusted.reason);
+      const read = readProjectIdFromRoots(trusted.roots);
+      if (read.status === "failed") throw projectIdFailed(directory, read.reason);
+      return { projectId: read.status === "found" ? read.id : undefined, projectName };
+    }
+    const nonGitRoot = sessionRoot || directory;
+    const projectName = dirName(nonGitRoot);
+    if (!projectIdEnabled) return { projectName };
+    const trusted = selectTrustedProjectIdRoots({ nonGitRoot }, config, opts);
+    if (trusted.status === "failed") throw projectIdFailed(directory, trusted.reason);
+    const read = readProjectIdFromRoots(trusted.roots);
+    if (read.status === "failed") throw projectIdFailed(directory, read.reason);
+    return { projectId: read.status === "found" ? read.id : undefined, projectName };
+  }
+
+  // `resolveWorktrees: false`: never fall back to the main worktree root. When `projectIdFile` is
+  // off we skip git probing entirely (matching `gitProjectName`). When `projectIdFile` is on we
+  // mirror `mainWorktreeRoots`: probe `directory` first (so moving into another Git repo routes
+  // to that repo rather than mixing its history into `sessionRoot`'s bank), rescue non-Git dirs
+  // via `sessionRoot` (#3563), and refuse to guess on transient probe errors (#3950).
+  const nonGitRoot = sessionRoot || directory;
+  const resolveFallbackName = () =>
+    opts.stampWorktreeAwareFallback
+      ? gitProjectName(directory, true, sessionRoot)
+      : dirName(nonGitRoot);
+  if (!projectIdEnabled) return { projectName: resolveFallbackName() };
+
+  const probeCandidates = [
+    ...new Set([nearestExistingDir(directory), sessionRoot].filter(Boolean)),
+  ];
+  let layout: GitLayout = { status: "absent" };
+  for (const candidate of probeCandidates) {
+    const probe = probeGitLayout(candidate);
+    if (probe.status === "resolved") {
+      layout = probe;
+      break;
+    }
+    // Fail immediately when the higher-priority candidate hits a persistent transient probe error
+    // so a lower-priority candidate in another worktree cannot hijack the bank.
+    if (probe.status === "failed") throw probeFailed(directory, probe.reason);
+  }
+
+  const worktreeRoot = layout.status === "resolved" ? layout.worktreeRoot : undefined;
+  const targetRoot = worktreeRoot ?? nonGitRoot;
+  const trusted = selectTrustedProjectIdRoots(
+    worktreeRoot ? { worktreeRoot } : { nonGitRoot: targetRoot },
+    config,
+    opts
+  );
+  if (trusted.status === "failed") throw projectIdFailed(directory, trusted.reason);
+  const read = readProjectIdFromRoots(trusted.roots);
+  if (read.status === "failed") throw projectIdFailed(directory, read.reason);
+  if (read.status === "found") {
+    // Every subdirectory of this worktree resolves to the same UUID bank, so its readable name
+    // must be the worktree root basename rather than whichever subdirectory the session started in.
+    return { projectId: read.id, projectName: dirName(targetRoot) };
+  }
+  return { projectName: resolveFallbackName() };
+}
+
+/**
+ * Value for `{projectId}` in retain/recall stamps: validated UUID from a trusted
+ * `.agents/project-id` when `projectIdFile: true`, falling back seamlessly to worktree-aware
+ * `{gitProject}` so both placeholders stay aligned on shared banks.
+ */
+export function projectIdOf(config: BankConfig, directory: string, sessionRoot?: string): string {
+  const identity = resolveProjectIdentity(config, directory, sessionRoot ?? "", {
+    allowMapPathToBank: true,
+    warnOnEmptyWhitelist: true,
+    stampWorktreeAwareFallback: true,
+  });
+  return identity.projectId ?? identity.projectName;
+}
+
 /** Derive the bank id for a working directory (see module doc for the resolution order). */
 export function deriveBankId(
   config: BankConfig,
@@ -327,6 +607,13 @@ export function deriveBankId(
     harness: () => harness,
     project: () => dirName(directory),
     gitProject: () => gitProjectName(directory, config.resolveWorktrees ?? true, sessionRoot),
+    projectId: () => {
+      const identity = resolveProjectIdentity(config, directory, sessionRoot ?? "", {
+        allowMapPathToBank: false,
+        warnOnEmptyWhitelist: true,
+      });
+      return identity.projectId ?? identity.projectName;
+    },
     channel: () => process.env.HINDSIGHT_CHANNEL_ID || "default",
     user: () => process.env.HINDSIGHT_USER_ID || "anonymous",
   };
@@ -346,6 +633,12 @@ export function deriveBankId(
  * and the repository are the same unit; `undefined` means "this bank is not one repo's" and leaves
  * the caller to name it some other way.
  *
+ * For a `{projectId}` template, the bank still belongs to one repository and this returns the
+ * human-readable repository/worktree name (never the raw UUID) so page queries remain natural
+ * language. Note that renaming a local checkout triggers a one-time page scope re-sync, and two
+ * separate local clones of the same UUID repo with different directory names will alternate their
+ * directory names in page scopes.
+ *
  * Deliberately failure-tolerant where `deriveBankId` refuses to guess: a probe that cannot name the
  * repository yields `undefined` rather than throwing, because the strict rule protects bank
  * IDENTITY (#3950) and nothing here decides which bank is written to.
@@ -360,15 +653,55 @@ export function bankProjectName(
   const dynamic = config.dynamicBankId ?? !config.bankId;
   if (!dynamic) return undefined;
 
-  // Only `{gitProject}` ties the id to the repository. `{project}` is the live directory basename
-  // and names a subdirectory as readily as a repo, so it does not qualify.
+  // Only `{gitProject}` or `{projectId}` ties the id to a single repository. `{project}` is the
+  // live directory basename and names a subdirectory as readily as a repo, so it does not qualify.
   const template = config.bankIdTemplate || DEFAULT_TEMPLATE;
-  if (!template.includes("{gitProject}")) return undefined;
+  const usesProjectId = template.includes("{projectId}");
+  if (!template.includes("{gitProject}") && !usesProjectId) return undefined;
 
   try {
-    // The IDENTICAL call `deriveBankId` makes for the placeholder, `resolveWorktrees` and
-    // `sessionRoot` included — a second, subtly different derivation is the bug being fixed.
+    // Under `resolveWorktrees: true` (the default), the readable name is always `gitProjectName`
+    // regardless of `.agents/project-id`, so skip unnecessary file I/O. Only `resolveWorktrees:
+    // false` + `projectIdFile: true` needs `resolveProjectIdentity` to lift a worktree subdir's
+    // page scope up to its worktree root basename when a UUID was read there.
+    if (usesProjectId && config.resolveWorktrees === false && config.projectIdFile === true) {
+      return resolveProjectIdentity(config, directory, sessionRoot ?? "", {
+        allowMapPathToBank: false,
+        warnOnEmptyWhitelist: false,
+      }).projectName;
+    }
     return gitProjectName(directory, config.resolveWorktrees ?? true, sessionRoot);
+  } catch (error) {
+    if (error instanceof BankResolutionError) return undefined;
+    throw error;
+  }
+}
+
+/**
+ * Human-readable display label (`bank.name`) to seed when a UUID-keyed bank still carries the
+ * server's default name, or undefined when the bank id is already human-readable or not tied to a
+ * single repository.
+ */
+export function bankDisplayName(
+  config: BankConfig,
+  directory: string,
+  sessionRoot?: string
+): string | undefined {
+  if (config.projectIdFile !== true) return undefined;
+  if (mappedBank(config, directory, sessionRoot)) return undefined;
+
+  const dynamic = config.dynamicBankId ?? !config.bankId;
+  if (!dynamic) return undefined;
+
+  const template = config.bankIdTemplate || DEFAULT_TEMPLATE;
+  if (!template.includes("{projectId}")) return undefined;
+
+  try {
+    const identity = resolveProjectIdentity(config, directory, sessionRoot ?? "", {
+      allowMapPathToBank: false,
+      warnOnEmptyWhitelist: false,
+    });
+    return identity.projectId ? identity.projectName : undefined;
   } catch (error) {
     if (error instanceof BankResolutionError) return undefined;
     throw error;

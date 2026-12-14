@@ -22,7 +22,7 @@
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { bankProjectName, deriveBankIdOrSkip } from "./core/bank";
+import { bankDisplayName, bankProjectName, deriveBankIdOrSkip } from "./core/bank";
 import { ingestChats } from "./core/chat";
 import { applyBankConfig, loadConfig } from "./core/config";
 import { commitsSince, repoNameOf, retainCommit, syncGitLog } from "./core/git";
@@ -108,6 +108,9 @@ const HARNESS = arg("harness") ?? cfg0.harness;
 // destination, so neither may claim to name the bank after this single repository.
 const IS_DERIVED_OWN_BANK = Boolean(REPO && !EXPLICIT_BANK && resolved0.bankId === BANK);
 const PAGE_PROJECT = IS_DERIVED_OWN_BANK ? bankProjectName(cfg, REPO!, SESSION_ROOT) : undefined;
+const BANK_DISPLAY_NAME = IS_DERIVED_OWN_BANK
+  ? bankDisplayName(cfg, REPO!, SESSION_ROOT)
+  : undefined;
 const API_URL = arg("api-url") ?? cfg.apiUrl;
 const API_TOKEN = arg("api-token") ?? cfg.apiToken;
 const CONV = arg("conversations");
@@ -171,6 +174,7 @@ async function main() {
       // `banks.<id>.bank` rename below it can point many repos at one destination, so a renamed
       // bank is not this repo's either. Undefined gives the shared-bank scope (#4490).
       project: PAGE_PROJECT,
+      displayName: BANK_DISPLAY_NAME,
       pageScope: cfg.pageScope,
       maxParallelRetains: cfg.maxParallelRetains,
       observationScopes: cfg.observationScopes,

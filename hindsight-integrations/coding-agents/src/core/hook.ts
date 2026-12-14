@@ -529,13 +529,17 @@ export async function runHook(
     observationScopes: cfg.observationScopes,
     pageSearchLimit: cfg.pageSearchLimit,
     recallOptions: cfg.recallOptions,
-    recallTags: resolveRecallTags(cfg.recallTags, {
-      directory: cwd,
-      sessionRoot,
-      harness: spec.harness,
-      bankId,
-      sessionId,
-    }),
+    recallTags: resolveRecallTags(
+      cfg.recallTags,
+      {
+        directory: cwd,
+        sessionRoot,
+        harness: spec.harness,
+        bankId,
+        sessionId,
+      },
+      cfg
+    ),
     recallTagsMatch: cfg.recallTagsMatch,
   });
   const cacheFile = sessionCacheFile(spec.harness, sessionId || "no-session");

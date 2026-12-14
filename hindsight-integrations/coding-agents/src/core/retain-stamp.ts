@@ -11,6 +11,7 @@
  * the dynamic bank id uses, plus the things only a retain knows (its bank and session):
  *
  *   {gitProject} worktree-aware repo name      {project}  working-directory basename
+ *   {projectId}  `.agents/project-id` UUID (when enabled & trusted) or `{gitProject}` fallback
  *   {harness}    the agent that wrote it       {bankId}   the bank being written to
  *   {sessionId}  the agent session             {timestamp} ISO-8601, resolved at retain time
  *   {channel}    $HINDSIGHT_CHANNEL_ID         {user}     $HINDSIGHT_USER_ID
@@ -29,7 +30,7 @@
  */
 import { applyTemplate, type Resolvers } from "./template";
 import { log } from "./log";
-import { projectNameOf } from "./bank";
+import { type BankConfig, projectIdOf, projectNameOf } from "./bank";
 import { gitBranch } from "./git";
 import { basename } from "node:path";
 
@@ -57,7 +58,10 @@ export interface RetainStamp {
   context?: string;
 }
 
-export interface RetainStampConfig {
+export interface RetainStampConfig extends Pick<
+  BankConfig,
+  "projectIdFile" | "optInPaths" | "resolveWorktrees" | "mapPathToBank"
+> {
   retainTags?: string[];
   retainMetadata?: Record<string, string>;
   retainContext?: string;
@@ -76,11 +80,16 @@ function branchLookup(ctx: RetainStampContext): () => string | null {
       : branch;
 }
 
-function resolversFor(ctx: RetainStampContext, branchOf: () => string | null): Resolvers {
+function resolversFor(
+  ctx: RetainStampContext,
+  branchOf: () => string | null,
+  bankConfig: BankConfig
+): Resolvers {
   return {
     // Worktree-aware like the bank id, so every linked worktree of a repo stamps the SAME name —
     // otherwise a shared bank ends up with `project:app` and `project:app-wt2` for one repository.
     gitProject: () => projectNameOf(ctx.directory, ctx.sessionRoot),
+    projectId: () => projectIdOf(bankConfig, ctx.directory, ctx.sessionRoot),
     project: () => (ctx.directory ? basename(ctx.directory) : "unknown"),
     harness: () => ctx.harness,
     bankId: () => ctx.bankId,
@@ -100,7 +109,7 @@ export function buildRetainStamp(cfg: RetainStampConfig, ctx: RetainStampContext
   // Built lazily and memoized: {gitProject} shells out to git, and a config using it in both a tag
   // and a metadata value should not pay for that twice per retain.
   const branchOf = branchLookup(ctx);
-  const base = resolversFor(ctx, branchOf);
+  const base = resolversFor(ctx, branchOf, cfg);
   const cache = new Map<string, string>();
   const resolvers: Resolvers = Object.fromEntries(
     Object.entries(base).map(([name, resolve]) => [
@@ -147,8 +156,12 @@ export function buildRetainStamp(cfg: RetainStampConfig, ctx: RetainStampContext
  * bank reads back exactly the tag it writes. `source:`/`harness:` entries are kept here: narrowing
  * a READ to them is legitimate, only writing them is reserved.
  */
-export function resolveRecallTags(templates: string[], ctx: RetainStampContext): string[] {
+export function resolveRecallTags(
+  templates: string[],
+  ctx: RetainStampContext,
+  bankConfig: BankConfig
+): string[] {
   if (!templates.length) return [];
-  const resolvers = resolversFor(ctx, branchLookup(ctx));
+  const resolvers = resolversFor(ctx, branchLookup(ctx), bankConfig);
   return templates.map((t) => applyTemplate(t, resolvers, "recallTags").trim()).filter(Boolean);
 }

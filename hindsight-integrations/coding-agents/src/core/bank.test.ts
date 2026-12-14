@@ -102,6 +102,63 @@ describe("deriveBankId", () => {
       expect(err.mock.calls[0][0]).toContain("{gitProjectId}");
       err.mockRestore();
     });
+
+    it("{projectId} throws BankResolutionError when the git probe fails (#3950)", () => {
+      mockProbe.mockReturnValue({ status: "failed", reason: "EAGAIN" });
+      expect(() =>
+        deriveBankId(
+          { bankIdTemplate: "project-{projectId}", projectIdFile: true, optInPaths: ["/home/me"] },
+          "/home/me/dev/myrepo-wt"
+        )
+      ).toThrow(/git probe failed/);
+    });
+
+    it("{projectId} throws on git probe failure when projectIdFile is true even if resolveWorktrees is false", () => {
+      mockProbe.mockReturnValue({ status: "failed", reason: "EAGAIN" });
+      expect(() =>
+        deriveBankId(
+          {
+            bankIdTemplate: "project-{projectId}",
+            projectIdFile: true,
+            resolveWorktrees: false,
+            optInPaths: ["/home/me"],
+          },
+          "/home/me/dev/myrepo-wt"
+        )
+      ).toThrow(/git probe failed/);
+      // With projectIdFile off, resolveWorktrees: false still skips probing git completely.
+      mockProbe.mockClear();
+      expect(
+        deriveBankId(
+          { bankIdTemplate: "project-{projectId}", resolveWorktrees: false },
+          "/home/me/dev/myrepo-wt"
+        )
+      ).toBe("project-myrepo-wt");
+      expect(mockProbe).not.toHaveBeenCalled();
+    });
+
+    it("fails immediately when primary cwd git probe fails under resolveWorktrees: false instead of falling through to sessionRoot", () => {
+      mockProbe.mockReturnValueOnce({ status: "failed", reason: "EIO" }).mockReturnValueOnce({
+        status: "resolved",
+        commonDir: "/home/me/dev/wt-a/.git",
+        bare: false,
+        worktreeRoot: "/home/me/dev/wt-a",
+      });
+      expect(() =>
+        deriveBankId(
+          {
+            bankIdTemplate: "project-{projectId}",
+            projectIdFile: true,
+            resolveWorktrees: false,
+            optInPaths: ["/home/me"],
+          },
+          "/home/me/dev/wt-b",
+          "claude-code",
+          "/home/me/dev/wt-a"
+        )
+      ).toThrow(/git probe failed.*EIO/);
+      expect(mockProbe).toHaveBeenCalledTimes(1);
+    });
   });
 
   describe("mapPathToBank", () => {

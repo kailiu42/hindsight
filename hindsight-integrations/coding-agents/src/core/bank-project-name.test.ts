@@ -48,6 +48,12 @@ describe("bankProjectName", () => {
       expect(bankProjectName(cfg, "/home/me/dev/myrepo")).toBe("myrepo");
     });
 
+    it("answers with the readable repo name for a template keyed on {projectId}", () => {
+      mockProbe.mockReturnValue(inRepo("/home/me/dev/myrepo/.git"));
+      const cfg = { bankIdTemplate: "project-{projectId}", projectIdFile: true };
+      expect(bankProjectName(cfg, "/home/me/dev/myrepo")).toBe("myrepo");
+    });
+
     it("honours resolveWorktrees:false — the SAME call the bank id makes, not a second one", () => {
       mockProbe.mockReturnValue(inRepo("/home/me/dev/myrepo/.git"));
       const cfg = { resolveWorktrees: false };

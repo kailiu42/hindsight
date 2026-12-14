@@ -204,10 +204,9 @@ describe("retainContext", () => {
 describe("resolveRecallTags (#4226)", () => {
   it("resolves the retainTags placeholders and keeps the namespaces only writes reserve", () => {
     const name = repo.split("/").pop()!;
-    expect(resolveRecallTags(["project:{gitProject}", "harness:{harness}", " "], ctx())).toEqual([
-      `project:${name}`,
-      "harness:codex",
-    ]);
-    expect(resolveRecallTags([], ctx())).toEqual([]);
+    expect(
+      resolveRecallTags(["project:{gitProject}", "harness:{harness}", " "], ctx(), {})
+    ).toEqual([`project:${name}`, "harness:codex"]);
+    expect(resolveRecallTags([], ctx(), {})).toEqual([]);
   });
 });

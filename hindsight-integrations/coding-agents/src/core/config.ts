@@ -93,9 +93,15 @@ export interface RawConfig {
   bankId?: string; // EXPLICIT memory bank id — set = static bank; unset = per-repo dynamic (core/bank.ts)
   dynamicBankId?: boolean; // force dynamic resolution even when bankId is set (default: dynamic iff no bankId)
   bankIdTemplate?: string; // dynamic bank id format (default "coding-agent::{gitProject}" — harness-neutral) —
-  //   placeholders: {gitProject} {project} {harness} {channel} {user} (see core/bank.ts)
+  //   placeholders: {gitProject} {projectId} {project} {harness} {channel} {user} (see core/bank.ts)
   mapPathToBank?: Record<string, string>; // absolute path -> bank; longest prefix wins; overrides everything
   resolveWorktrees?: boolean; // {gitProject}: worktrees share the main repo's bank (default true)
+  /** Read a repository's `.agents/project-id` UUID file for the `{projectId}` placeholder
+   *  (default false: opt-in, fail-closed). Even when enabled, the canonical project root MUST sit
+   *  within `optInPaths` for bank routing (and `optInPaths` or `mapPathToBank` for `retainTags`,
+   *  `retainMetadata`, `retainContext`, and `recallTags`; linked worktrees inherit their main
+   *  checkout's trust) so an untrusted clone cannot redirect memory to another bank. */
+  projectIdFile?: boolean;
   /** Run memory ONLY in projects that were opted in (default false: every project gets memory,
    *  which is what makes the plugin zero-setup). With it on, an unlisted project is inert — no
    *  bank is created, nothing is retained, no seed runs — so unrelated work leaves no trace. */
@@ -282,9 +288,9 @@ export interface RawConfig {
    *  "none"    = git ingestion off entirely. Default "message" (cheap by default; opt into depth). */
   gitIngest?: "message" | "full" | "none";
   /** Extra tags stamped on every session write-back, e.g. ["project:{gitProject}", "env:work"].
-   *  Placeholders: {gitProject} {project} {harness} {bankId} {sessionId} {timestamp} {channel}
-   *  {user} {branch} (see core/retain-stamp.ts). Mainly for a SHARED bank, where the bank id no longer says
-   *  which repo a memory came from. Built-in tags win on conflict. */
+   *  Placeholders: {gitProject} {projectId} {project} {harness} {bankId} {sessionId} {timestamp}
+   *  {channel} {user} {branch} (see core/retain-stamp.ts). Mainly for a SHARED bank, where the bank
+   *  id no longer says which repo a memory came from. Built-in tags win on conflict. */
   retainTags?: string[];
   /** Extra metadata stamped on every session write-back, e.g. {"repo": "{gitProject}"}. Same
    *  placeholders as retainTags; built-in metadata (harness attribution) wins on conflict. */
@@ -385,6 +391,7 @@ export interface Config {
   bankIdTemplate?: string;
   mapPathToBank?: Record<string, string>;
   resolveWorktrees?: boolean;
+  projectIdFile: boolean;
   optInOnly: boolean;
   optInPaths: string[];
   harness: string;
@@ -701,6 +708,8 @@ export function resolveConfig(raw: RawConfig = {}): Config {
     bankIdTemplate: raw.bankIdTemplate,
     mapPathToBank: raw.mapPathToBank,
     resolveWorktrees: raw.resolveWorktrees,
+    // Explicit boolean check: hand-edited JSON like `"projectIdFile": "false"` must stay off.
+    projectIdFile: raw.projectIdFile === true,
     optInOnly: raw.optInOnly ?? false,
     // Same shape as retainTags: a config typo must not become a path that silently approves nothing.
     optInPaths: Array.isArray(raw.optInPaths)
@@ -892,6 +901,7 @@ const ENV_KEYS = {
   dynamicBankId: "HINDSIGHT_DYNAMIC_BANK_ID",
   bankIdTemplate: "HINDSIGHT_BANK_ID_TEMPLATE",
   resolveWorktrees: "HINDSIGHT_RESOLVE_WORKTREES",
+  projectIdFile: "HINDSIGHT_PROJECT_ID_FILE",
   optInOnly: "HINDSIGHT_OPT_IN_ONLY",
   optInPaths: "HINDSIGHT_OPT_IN_PATHS",
   harness: "HINDSIGHT_HARNESS",
@@ -940,6 +950,7 @@ const ENV_KEYS = {
 const ENV_BOOLEANS = new Set<keyof RawConfig>([
   "dynamicBankId",
   "resolveWorktrees",
+  "projectIdFile",
   "optInOnly",
   "disabled",
   "retainSessions",
@@ -1055,6 +1066,7 @@ const BANK_OVERRIDE_EXCLUDED = [
   "mapPathToBank",
   "dynamicBankId",
   "resolveWorktrees",
+  "projectIdFile",
   // Approval is decided BEFORE the bank is resolved, so a `banks.<id>` section naming these could
   // only ever arrive too late to matter — strip them rather than let them read as effective.
   "optInOnly",

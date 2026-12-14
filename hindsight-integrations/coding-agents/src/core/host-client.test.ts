@@ -115,6 +115,65 @@ describe("resolveHostMemory", () => {
     expect(bankId).toBe("");
   });
 
+  it("skips dynamic recallTags resolution when memory is globally disabled", async () => {
+    const uuid = "01960a1e-7b2c-7d3e-8f4a-5b6c7d8e9f01";
+    mkdirSync(join(root, ".agents"), { recursive: true });
+    writeFileSync(join(root, ".agents", "project-id"), `${uuid}\n`);
+    writeConfig({
+      disabled: true,
+      apiUrl: "http://server",
+      projectIdFile: true,
+      optInPaths: [root],
+      recallTags: ["project:{projectId}"],
+    });
+    const fetchMock = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) =>
+      Response.json({ text: "answer", results: [] })
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const { resolveHostMemory } = await loadFactory();
+      const { cfg, bankId, client } = resolveHostMemory("dsh", root);
+      expect(cfg.disabled).toBe(true);
+      expect(bankId).toBe("");
+      await client.reflect("why?", { timeoutMs: 5_000 });
+      expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)).tags).toBeUndefined();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("skips .agents/project-id reads when a per-bank override disables the workspace", async () => {
+    const uuid = "01960a1e-7b2c-7d3e-8f4a-5b6c7d8e9f01";
+    const repo = join(root, "disabled-repo");
+    mkdirSync(join(repo, ".agents"), { recursive: true });
+    writeFileSync(join(repo, ".agents", "project-id"), `${uuid}\n`);
+    writeConfig({
+      apiUrl: "http://server",
+      bankId: "shared-memory",
+      projectIdFile: true,
+      optInPaths: [root],
+      recallTags: ["project:{projectId}"],
+      banks: { "shared-memory": { disabled: true } },
+    });
+    const fetchMock = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) =>
+      Response.json({ text: "answer", results: [] })
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const { resolveHostMemory } = await loadFactory();
+      const { cfg, client } = resolveHostMemory("dsh", repo);
+      expect(cfg.disabled).toBe(true);
+      expect(client.displayName).toBeUndefined();
+      await client.reflect("why?", { timeoutMs: 5_000 });
+      // Did not read `.agents/project-id`: fell back to repo basename instead of the UUID.
+      expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body)).tags).toEqual([
+        "project:disabled-repo",
+      ]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("re-resolves the token from the live config, so a rotation does not need a restart", async () => {
     writeConfig({ apiUrl: "http://server", apiToken: "old-key" });
     const { resolveHostMemory } = await loadFactory();

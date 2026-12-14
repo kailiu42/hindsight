@@ -46,16 +46,42 @@ const TRANSIENT = new Set(["EAGAIN", "EMFILE", "ENFILE", "EBUSY", "EINTR", "EIO"
 const ATTEMPTS = 3;
 const BACKOFF_MS = 20;
 
-function errorCode(error: unknown): string {
+export function errorCode(error: unknown): string {
   return (error as NodeJS.ErrnoException | undefined)?.code ?? "";
 }
+
+/** Whether an fs errno represents transient resource pressure worth retrying rather than absence. */
+export function isTransientFsError(error: unknown): boolean {
+  return TRANSIENT.has(errorCode(error));
+}
+
+/** Thrown inside a `withTransientRetry` callback when an fs call hit a retryable errno. */
+export class TransientFsError extends Error {}
 
 /** Synchronous backoff — the whole resolution path is sync (hooks call it before any await). */
 function sleepSync(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-class TransientProbeError extends Error {}
+/**
+ * Run a synchronous filesystem probe with bounded backoff on transient OS errors (`EAGAIN`,
+ * `EMFILE`, `EIO`, …). Callbacks signal retryable failures by throwing `TransientFsError`.
+ */
+export function withTransientRetry<T>(
+  fn: () => T
+): { ok: true; value: T } | { ok: false; reason: string } {
+  let last = "";
+  for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
+    if (attempt) sleepSync(BACKOFF_MS * attempt);
+    try {
+      return { ok: true, value: fn() };
+    } catch (error) {
+      if (!(error instanceof TransientFsError)) throw error;
+      last = error.message || "unknown";
+    }
+  }
+  return { ok: false, reason: last };
+}
 
 /** `lstat` reduced to the three answers the walk cares about; transient failures propagate. */
 function entryKind(path: string): "dir" | "file" | "none" {
@@ -63,7 +89,7 @@ function entryKind(path: string): "dir" | "file" | "none" {
     const st = lstatSync(path);
     return st.isDirectory() ? "dir" : "file";
   } catch (error) {
-    if (TRANSIENT.has(errorCode(error))) throw new TransientProbeError(errorCode(error));
+    if (TRANSIENT.has(errorCode(error))) throw new TransientFsError(errorCode(error));
     return "none"; // ENOENT, ENOTDIR, and unreadable paths: nothing discoverable here
   }
 }
@@ -72,7 +98,7 @@ function readTextOrNull(path: string): string | null {
   try {
     return readFileSync(path, "utf8");
   } catch (error) {
-    if (TRANSIENT.has(errorCode(error))) throw new TransientProbeError(errorCode(error));
+    if (TRANSIENT.has(errorCode(error))) throw new TransientFsError(errorCode(error));
     return null;
   }
 }
@@ -166,14 +192,10 @@ function probeOnce(directory: string): GitLayout {
  */
 export function probeGitLayout(directory: string): GitLayout {
   if (!directory) return { status: "absent" };
-  let last = "";
-  for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
-    if (attempt) sleepSync(BACKOFF_MS * attempt);
-    try {
-      return probeOnce(directory);
-    } catch (error) {
-      last = error instanceof TransientProbeError ? error.message : errorCode(error) || "unknown";
-    }
+  try {
+    const result = withTransientRetry(() => probeOnce(directory));
+    return result.ok ? result.value : { status: "failed", reason: result.reason };
+  } catch (error) {
+    return { status: "failed", reason: errorCode(error) || "unknown" };
   }
-  return { status: "failed", reason: last };
 }

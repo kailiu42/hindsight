@@ -100,6 +100,77 @@ it("a run whose lease was taken over stops", async () => {
   expect(await first.exited).toBe(0);
 }, 30_000);
 
+it("uses --session-root for UUID bank resolution while keeping --repo paths overrides", async () => {
+  const uuid = "01960a1e-7b2c-7d3e-8f4a-5b6c7d8e9f01";
+  const notesRoot = join(home, "notes");
+  const chapterDir = join(notesRoot, "chapter");
+  mkdirSync(join(notesRoot, ".agents"), { recursive: true });
+  mkdirSync(chapterDir, { recursive: true });
+  writeFileSync(join(notesRoot, ".agents", "project-id"), `${uuid}\n`);
+
+  const cfgFile = join(home, "coding-agent.json");
+  const seenPaths: string[] = [];
+  const customServer = createServer((req, res) => {
+    seenPaths.push(req.url ?? "");
+    res.writeHead(200, { "Content-Type": "application/json" });
+    if ((req.url ?? "").includes("/documents")) {
+      res.end(JSON.stringify({ items: [] }));
+    } else if ((req.url ?? "").includes("/banks?")) {
+      res.end(JSON.stringify({ banks: [{ bank_id: `project-${uuid}`, name: "notes" }] }));
+    } else {
+      res.end(JSON.stringify({ ok: true }));
+    }
+  });
+  await new Promise<void>((r) => customServer.listen(0, "127.0.0.1", r));
+  const customUrl = `http://127.0.0.1:${(customServer.address() as AddressInfo).port}`;
+  writeFileSync(
+    cfgFile,
+    JSON.stringify({
+      // Default server is invalid; only the subdir's `paths` override points at our test server.
+      apiUrl: "http://127.0.0.1:1",
+      bankIdTemplate: "project-{projectId}",
+      projectIdFile: true,
+      optInPaths: [notesRoot],
+      retainSessions: false,
+      manageBankConfig: false,
+      paths: {
+        [chapterDir]: { apiUrl: customUrl },
+      },
+    })
+  );
+
+  try {
+    let out = "";
+    const child = spawn(
+      process.execPath,
+      [
+        deepen,
+        "--repo",
+        chapterDir,
+        "--session-root",
+        notesRoot,
+        "--config",
+        cfgFile,
+        "--harness",
+        "codex",
+        "--git-ingest",
+        "none",
+      ],
+      { env: { ...process.env, TMPDIR: home, HOME: home }, stdio: ["ignore", "pipe", "pipe"] }
+    );
+    children.push(child);
+    child.stdout.on("data", (d) => (out += d));
+    child.stderr.on("data", (d) => (out += d));
+    const code = await new Promise<number | null>((r) => child.once("exit", (c) => r(c)));
+    expect(code, out).toBe(0);
+    expect(out).toContain(`bank=project-${uuid}`);
+    expect(seenPaths.some((p) => p.includes(`/banks/project-${uuid}/`))).toBe(true);
+  } finally {
+    customServer.closeAllConnections();
+    customServer.close();
+  }
+}, 30_000);
+
 it("ignores --session-root when --repo is a different git repo under resolveWorktrees: false (projectIdFile off)", async () => {
   const repoA = join(home, "repo-a");
   const repoB = join(home, "repo-b");
